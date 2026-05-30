@@ -2,11 +2,11 @@
 
 [Read in English](./README.md) | [Leia em português](./README.pt.md)
 
-[Amazon Bedrock](https://aws.amazon.com/bedrock/) es un servicio totalmente gestionado que ofrece una selección de modelos fundacionales (FM) de alto rendimiento de las principales empresas de IA a través de una sola API, junto con un amplio conjunto de capacidades necesarias para crear aplicaciones de IA generativa, simplificando el desarrollo y manteniendo la privacidad y la seguridad. Utilizando Amazon Bedrock, es posible construir un portal de autoservicio web que permite validar si una política de [AWS Identity and Access Management (IAM)](https://aws.amazon.com/iam/) cumple con el principio de mínimo privilegio, e incluso generar nuevas políticas a partir de descripciones en lenguaje natural — buscando agilizar el proceso de aprobación de permisos dentro de una organización sin comprometer la seguridad.
+Las aprobaciones de permisos ralentizan la entrega. Los equipos de proyecto solicitan acceso a [AWS Identity and Access Management (IAM)](https://aws.amazon.com/iam/), el equipo de seguridad lo valida, y las solicitudes que no cumplen el mínimo privilegio generan rondas de idas y vueltas. Esta solución es un portal de autoservicio web que verifica si una política IAM cumple el principio de mínimo privilegio y genera nuevas políticas a partir de descripciones en lenguaje natural. Usa [Amazon Bedrock](https://aws.amazon.com/bedrock/) (Claude Sonnet 4.5) e [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) para definir los permisos correctos desde el primer intento, sin comprometer la seguridad.
 
-Las organizaciones se encuentran en constante evolución desarrollando nuevos proyectos y aplicaciones. Parte esencial para el funcionamiento de estas aplicaciones es que cuenten con permisos y accesos para realizar distintas acciones en servicios y recursos de AWS. Estas acciones se especifican a través de [políticas IAM](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html), las cuales se expresan en formato JSON.
+Las organizaciones desarrollan nuevos proyectos y aplicaciones que necesitan permisos para actuar sobre servicios y recursos de AWS. Estos permisos se definen en [políticas IAM](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html), escritas en formato JSON.
 
-Es normal que las áreas dueñas de los proyectos realicen solicitudes de permisos para el funcionamiento de sus aplicaciones y que el área de seguridad de la organización valide, apruebe o rechace estas solicitudes. El problema surge cuando las áreas de proyecto solicitan accesos que no cumplen con el principio de mínimo privilegio. Asimismo, este problema se incrementa cuando las áreas de seguridad no cuentan con los detalles del alcance de estas aplicaciones y deben limitarse a hacer cumplir las buenas prácticas. Debido a la necesidad de aprobación de permisos, la interacción entre las áreas de desarrollo y aplicaciones puede convertirse en un cuello de botella que retrase la entrega de nuevos proyectos y funcionalidades para la organización.
+Los equipos de proyecto solicitan permisos para sus aplicaciones, y el equipo de seguridad valida, aprueba o rechaza cada solicitud. El problema surge cuando una solicitud no cumple el mínimo privilegio. El problema crece cuando el equipo de seguridad no tiene detalle del alcance de la aplicación y solo puede hacer cumplir las buenas prácticas. Estos ciclos de aprobación se convierten en cuellos de botella que retrasan nuevos proyectos y funcionalidades.
 
 ![security-flow](./images/security_flow.png)
 
@@ -40,20 +40,27 @@ El siguiente diagrama de arquitectura describe el funcionamiento del portal de a
 
 El portal de autoservicio utiliza [Amazon CloudFront](https://aws.amazon.com/cloudfront/) (1) como punto de entrada único, sirviendo tanto el frontend React desde un bucket de [Amazon S3](https://aws.amazon.com/s3/) (2) como actuando de proxy para las llamadas API hacia [Amazon API Gateway](https://aws.amazon.com/api-gateway/) (3). CloudFront agrega un header secreto de origen a las solicitudes API, asegurando que solo las solicitudes a través de CloudFront lleguen al backend.
 
-API Gateway invoca las funciones [AWS Lambda](https://aws.amazon.com/lambda/) (4), las cuales envían la política a [Amazon Bedrock](https://aws.amazon.com/bedrock/) (5) para análisis o generación usando Claude Sonnet 4.5, y a [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) (6) para validación verificada de la política. Todas las solicitudes se registran en [Amazon DynamoDB](https://aws.amazon.com/dynamodb/) (7) para fines de auditoría.
+API Gateway invoca adaptadores delgados de [AWS Lambda](https://aws.amazon.com/lambda/) (4) que reenvían cada solicitud a uno de dos [Amazon Bedrock AgentCore Runtimes](https://docs.aws.amazon.com/bedrock-agentcore/) (5). Cada runtime aloja un agente construido con [Strands Agents SDK](https://strandsagents.com/) que llama a [Amazon Bedrock](https://aws.amazon.com/bedrock/) (6) con Claude Sonnet 4.5, y a [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) (7) para validación verificada de la política. Todas las solicitudes se registran en [Amazon DynamoDB](https://aws.amazon.com/dynamodb/) (8) para fines de auditoría.
 
-Tanto CloudFront como API Gateway están protegidos por [AWS WAFv2](https://aws.amazon.com/waf/) con grupos de reglas administradas para reputación de IP, exploits comunes e inputs maliciosos conocidos.
+Tanto CloudFront como API Gateway están protegidos por [AWS WAFv2](https://aws.amazon.com/waf/) con grupos de reglas administradas para reputación de IP, exploits comunes e inputs maliciosos conocidos, más una regla de limitación de tasa por IP.
 
 ## Seguridad
 
-- El API Gateway no está expuesto directamente a internet — todo el tráfico fluye a través de CloudFront, que agrega un header secreto de verificación de origen. Las funciones Lambda rechazan solicitudes sin este header.
-- [AWS WAFv2](https://aws.amazon.com/waf/) protege tanto CloudFront como API Gateway con tres grupos de reglas administradas de AWS: lista de reputación de IP, conjunto de reglas comunes e inputs maliciosos conocidos.
+- El API Gateway no está expuesto directamente a internet — todo el tráfico fluye a través de CloudFront, que agrega un header secreto de verificación de origen. Las funciones Lambda rechazan solicitudes sin este header. Las Lambdas leen el secreto desde [AWS Secrets Manager](https://aws.amazon.com/secrets-manager/) en tiempo de ejecución; el valor nunca se almacena en la configuración de entorno de la Lambda.
+- [AWS WAFv2](https://aws.amazon.com/waf/) protege tanto CloudFront como API Gateway con tres grupos de reglas administradas de AWS (lista de reputación de IP, conjunto de reglas comunes e inputs maliciosos conocidos) y una regla de tasa por IP que bloquea cualquier IP de origen que supere 600 solicitudes en una ventana de 5 minutos. La regla de tasa es por cliente y mitiga ataques de denial-of-wallet contra el endpoint respaldado por Bedrock, complementando el plan de uso global de API Gateway.
+- CloudFront devuelve headers de seguridad en la aplicación web: HSTS (1 año, `includeSubDomains`, `preload`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, un `Referrer-Policy` y un Content-Security-Policy. Estos headers aplican solo a la SPA, no a las respuestas de `/api/*`.
+- El enrutamiento de la single-page-app lo maneja una CloudFront Function limitada al comportamiento de la aplicación web. Los códigos de error de `/api/*` (incluyendo bloqueos de WAF y respuestas de límite de tasa) se pasan sin modificar, de modo que el frontend y el cliente MCP ven errores reales en lugar de un `200` enmascarado.
 - Todo el tráfico está cifrado en tránsito (HTTPS obligatorio, TLS 1.2 mínimo).
 - Los buckets S3 tienen el acceso público completamente bloqueado; el acceso es solo a través de CloudFront Origin Access Control (OAC).
-- Los roles de ejecución de Lambda siguen el principio de mínimo privilegio — limitados a ARNs específicos del modelo Bedrock y la tabla DynamoDB.
+- Los roles de ejecución de Lambda están limitados a `bedrock-agentcore:InvokeAgentRuntime` contra el ARN específico del runtime, más `secretsmanager:GetSecretValue` sobre el único secreto de verificación de origen. Las Lambdas no tienen permisos directos sobre Bedrock ni IAM Access Analyzer.
+- Cada AgentCore Runtime tiene su propio rol de ejecución limitado al ARN específico del modelo Bedrock, el inference profile y `access-analyzer:ValidatePolicy`. La trust policy del runtime usa protección contra confused-deputy (condiciones `aws:SourceAccount` + `aws:SourceArn`).
 - API Gateway tiene un plan de uso con limitación de tasa (10 req/s) y cuota diaria (1.000 solicitudes).
 - Todas las solicitudes se registran en DynamoDB para auditoría y en CloudWatch para observabilidad.
-- El rastreo X-Ray está habilitado en Lambda y API Gateway.
+- El rastreo X-Ray está habilitado en Lambda y API Gateway. AgentCore Runtime emite sus propias trazas de observabilidad.
+
+### Región
+
+El stack se despliega en la región que apunte tu perfil de AWS CLI. Bedrock, IAM Access Analyzer y los AgentCore Runtimes usan la región de despliegue — ninguna región está hardcodeada. Confirma que Claude Sonnet 4.5 (el inference profile `us.anthropic.claude-sonnet-4-5-20250929-v1:0`) esté disponible en tu región objetivo antes de desplegar.
 
 ## Guía de Implementación
 
@@ -64,6 +71,7 @@ La solución se despliega usando [AWS CDK](https://aws.amazon.com/cdk/). Los mod
 - Python 3.13+
 - Node.js 18+
 - AWS CDK CLI (`npm install -g aws-cdk@latest`)
+- [`uv`](https://docs.astral.sh/uv/) — usado por CDK durante synth para empaquetar los agentes de AgentCore Runtime (wheels arm64). Instálelo con `brew install uv` en macOS o siga la guía oficial.
 - AWS CLI configurado con las credenciales apropiadas
 
 ### Configuración inicial (una sola vez)
@@ -102,18 +110,48 @@ pip install -r backend/requirements-test.txt
 python -m pytest backend/tests/ -v
 ```
 
-## Consideraciones de Costos
+## Estimación de Costos
 
-Esta solución utiliza varios servicios de AWS que pueden generar costos:
+Las cifras siguientes son estimaciones para `us-east-1`, precio de lista, sin impuestos, a mayo de 2026. Verifícalas contra las páginas de precios enlazadas antes de confiar en ellas. Se modelan dos niveles de uso: una herramienta interna de bajo tráfico (1.000 solicitudes/mes) y una moderada (10.000 solicitudes/mes). Se asume que cada solicitud usa unos 2.000 tokens de entrada y 1.500 de salida — un system prompt más una política o descripción, y una respuesta en markdown.
 
-- **Amazon Bedrock** — Se cobra por token de entrada/salida. Aplica el precio de Claude Sonnet 4.5. Cada análisis o generación de política utiliza típicamente entre 1.000 y 3.000 tokens. Ver [precios de Amazon Bedrock](https://aws.amazon.com/bedrock/pricing/).
-- **AWS Lambda** — Se cobra por solicitud y duración de cómputo. La capa gratuita incluye 1 millón de solicitudes/mes.
-- **Amazon DynamoDB** — Precio bajo demanda para escrituras del registro de auditoría. Costo mínimo para uso típico.
-- **Amazon CloudFront** — Se cobra por solicitud y transferencia de datos. La capa gratuita incluye 1 TB/mes.
-- **AWS WAFv2** — Se cobra por web ACL, por regla y por millón de solicitudes inspeccionadas.
-- **IAM Access Analyzer** — Las llamadas a la API `ValidatePolicy` son gratuitas.
+### Costo mensual fijo (independiente del tráfico)
 
-Para una demostración o herramienta interna de bajo tráfico, espere costos inferiores a $5/mes excluyendo el uso de Bedrock. Los costos de Bedrock dependen del volumen de análisis y generaciones de políticas.
+Estos recursos cuestan lo mismo sirvan 10 o 10.000 solicitudes.
+
+| Servicio | Driver | Costo mensual estimado |
+|---|---|---|
+| [AWS WAFv2](https://aws.amazon.com/waf/pricing/) | 2 web ACLs (CloudFront + API Gateway) × ($5 ACL + 3 grupos de reglas administradas + 1 regla de tasa) | ~$18 |
+| [AWS Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/) | 1 secreto de verificación de origen | ~$0,40 |
+| [Amazon CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) | 1 dashboard + 3 alarmas | ~$3 |
+| **Subtotal fijo** | | **~$21** |
+
+WAF es el costo fijo dominante. Eliminar la segunda web ACL (REGIONAL) sobre API Gateway reduce esa línea aproximadamente a la mitad si aceptas protección solo en CloudFront.
+
+### Costo variable por nivel de uso
+
+| Servicio | 1.000 sol/mes | 10.000 sol/mes |
+|---|---|---|
+| [Amazon Bedrock](https://aws.amazon.com/bedrock/pricing/) — Claude Sonnet 4.5 ($3,00/M entrada, $15,00/M salida) | ~$28 | ~$285 |
+| [Amazon Bedrock AgentCore Runtime](https://aws.amazon.com/bedrock/agentcore/pricing/) — CPU/memoria activa, facturado por segundo (sin cargo durante la espera de I/O del LLM) | unos pocos dólares | unos pocos dólares |
+| [Amazon API Gateway](https://aws.amazon.com/api-gateway/pricing/) — REST, $3,50/M solicitudes | <$0,01 | ~$0,04 |
+| [AWS Lambda](https://aws.amazon.com/lambda/pricing/) — adaptadores delgados, dentro de la capa gratuita de 1M solicitudes | $0 | $0 |
+| [Amazon DynamoDB](https://aws.amazon.com/dynamodb/pricing/) — escrituras de auditoría bajo demanda | <$0,01 | ~$0,02 |
+| [Amazon CloudFront](https://aws.amazon.com/cloudfront/pricing/) — dentro de la capa gratuita de 1 TB/mes | $0 | $0 |
+| [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) — `ValidatePolicy` | $0 | $0 |
+| **Subtotal variable** | **~$30** | **~$290** |
+
+### Total
+
+| Nivel | Total mensual estimado |
+|---|---|
+| Bajo tráfico (1.000 sol/mes) | **~$50** |
+| Tráfico moderado (10.000 sol/mes) | **~$310** |
+
+El uso de tokens de Bedrock domina la factura en todos los niveles. Para controlarlo: acorta los system prompts de los agentes, limita el historial de conversación (ya restringido a 20 mensajes) y enruta los turnos de bajo impacto a un modelo más pequeño si agregas uno. La línea de AgentCore Runtime se mantiene baja porque la facturación se pausa durante la espera de I/O del LLM, que es la mayor parte de cada solicitud.
+
+Dos notas sobre la precisión:
+- Las tarifas por segundo de CPU y memoria de AgentCore Runtime son por consumo y no se expresan aquí como un precio unitario único — confirma la tarifa actual en la [página de precios de AgentCore](https://aws.amazon.com/bedrock/agentcore/pricing/). Para esta carga de baja concurrencia el costo es menor frente a Bedrock.
+- Las cuentas nuevas de AWS reciben hasta $200 en créditos de la capa gratuita de AWS (aplicables a AgentCore y otros servicios elegibles), que pueden compensar los primeros meses.
 
 ## Limpieza
 
@@ -124,6 +162,35 @@ cdk destroy --app "python cdk/app.py" [--profile profilename]
 ```
 
 Esto eliminará todos los recursos creados por el stack. Tenga en cuenta que la tabla de auditoría de DynamoDB y el bucket de logs de S3 tienen `RemovalPolicy.RETAIN` y no se eliminarán automáticamente — elimínelos manualmente desde la consola de AWS si ya no los necesita.
+
+## Integración con MCP
+
+El repositorio incluye un servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) en `mcp-server/` para que agentes como Claude Desktop, Kiro o Cursor puedan usar el asistente desplegado directamente. Se exponen dos herramientas:
+
+- `analyze_iam_policy(policy, lang)` — devuelve el análisis en markdown junto con los hallazgos de IAM Access Analyzer.
+- `generate_iam_policy(description, lang)` — devuelve una política generada con su explicación, o una respuesta solicitando más detalles cuando la solicitud es demasiado amplia.
+
+El servidor es un cliente delgado que llama a la URL de CloudFront desplegada — no se requieren credenciales adicionales.
+
+```bash
+pip install -e ./mcp-server
+export POLICY_ASSISTANT_URL=https://dXXXXXXXX.cloudfront.net
+```
+
+Ejemplo de configuración para Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "policy-security-assistant": {
+      "command": "policy-security-assistant-mcp",
+      "env": { "POLICY_ASSISTANT_URL": "https://dXXXXXXXX.cloudfront.net" }
+    }
+  }
+}
+```
+
+Por ahora el servidor MCP se ejecuta localmente sobre stdio. Una próxima versión agregará un transporte remoto streamable-HTTP en la misma distribución de CloudFront, con autenticación por API key a través del usage plan existente de API Gateway. Más detalles en [`mcp-server/README.md`](./mcp-server/README.md).
 
 ## Conclusión
 

@@ -2,11 +2,11 @@
 
 [Leer en español](./README.es.md) | [Leia em português](./README.pt.md)
 
-[Amazon Bedrock](https://aws.amazon.com/bedrock/) is a fully managed service offering a selection of high-performance foundational models (FM) from leading AI companies through a single API, along with a comprehensive set of capabilities needed to create generative AI applications, simplifying development while maintaining privacy and security. Using Amazon Bedrock, it's possible to build a web self-service portal that checks whether an [AWS Identity and Access Management (IAM)](https://aws.amazon.com/iam/) policy adheres to the principle of least privilege, and even generate new policies from natural language descriptions — aiming to streamline the permission approval process within an organization without compromising security.
+Permission approvals slow down delivery. Project teams request [AWS Identity and Access Management (IAM)](https://aws.amazon.com/iam/) access, security teams validate it, and requests that miss least privilege trigger rounds of back-and-forth. This solution is a web self-service portal that checks whether an IAM policy follows the principle of least privilege and generates new policies from natural-language descriptions. It uses [Amazon Bedrock](https://aws.amazon.com/bedrock/) (Claude Sonnet 4.5) and [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) to get permissions right the first time, without compromising security.
 
-Organizations are constantly evolving, developing new projects and applications. Essential for these applications to function is having the necessary permissions and access to carry out various actions on AWS services and resources. These actions are specified through [IAM policies](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html), expressed in JSON format.
+Organizations develop new projects and applications that need permissions to act on AWS services and resources. These permissions are defined in [IAM policies](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html), written in JSON.
 
-Typically, project teams request permissions for their applications, and the organization's security team then validates, approves, or rejects these requests. Issues arise when project teams request access that doesn't align with the principle of least privilege. This challenge is magnified when security teams lack detailed insight into the applications and must enforce best practices. Due to the need for permission approvals, interactions between development and application areas can become bottlenecks, delaying the delivery of new projects and features to the organization.
+Project teams request permissions for their applications, and the security team validates, approves, or rejects each request. Issues arise when a request does not follow least privilege. The problem grows when security teams lack detailed insight into the application and can only enforce best practices. These approval cycles become bottlenecks that delay new projects and features.
 
 ![security-flow](./images/security_flow.png)
 
@@ -40,20 +40,27 @@ The following architecture diagram describes how the self-service portal operate
 
 The self-service portal uses [Amazon CloudFront](https://aws.amazon.com/cloudfront/) (1) as the single entry point, serving both the React frontend from an [Amazon S3](https://aws.amazon.com/s3/) bucket (2) and proxying API calls to [Amazon API Gateway](https://aws.amazon.com/api-gateway/) (3). CloudFront adds a secret origin header to API requests, ensuring that only requests through CloudFront reach the backend.
 
-API Gateway invokes [AWS Lambda](https://aws.amazon.com/lambda/) functions (4), which send the policy to [Amazon Bedrock](https://aws.amazon.com/bedrock/) (5) for analysis or generation using Claude Sonnet 4.5, and to [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) (6) for ground-truth policy validation. All requests are logged to [Amazon DynamoDB](https://aws.amazon.com/dynamodb/) (7) for audit purposes.
+API Gateway invokes thin [AWS Lambda](https://aws.amazon.com/lambda/) adapters (4) that forward each request to one of two [Amazon Bedrock AgentCore Runtimes](https://docs.aws.amazon.com/bedrock-agentcore/) (5). Each runtime hosts an agent built with the [Strands Agents SDK](https://strandsagents.com/) that calls [Amazon Bedrock](https://aws.amazon.com/bedrock/) (6) with Claude Sonnet 4.5, and [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) (7) for ground-truth policy validation. All requests are logged to [Amazon DynamoDB](https://aws.amazon.com/dynamodb/) (8) for audit purposes.
 
-Both CloudFront and API Gateway are protected by [AWS WAFv2](https://aws.amazon.com/waf/) with managed rule groups for IP reputation, common exploits, and known bad inputs.
+Both CloudFront and API Gateway are protected by [AWS WAFv2](https://aws.amazon.com/waf/) with managed rule groups for IP reputation, common exploits, and known bad inputs, plus a per-IP rate-based rule.
 
 ## Security
 
-- The API Gateway is not directly exposed to the internet — all traffic flows through CloudFront, which adds a secret origin verification header. Lambda functions reject requests without this header.
-- [AWS WAFv2](https://aws.amazon.com/waf/) protects both CloudFront and API Gateway with three AWS managed rule groups: IP reputation list, common rule set, and known bad inputs.
+- The API Gateway is not directly exposed to the internet — all traffic flows through CloudFront, which adds a secret origin verification header. Lambda functions reject requests without this header. Lambdas read the secret from [AWS Secrets Manager](https://aws.amazon.com/secrets-manager/) at runtime; the value is never stored in the Lambda environment configuration.
+- [AWS WAFv2](https://aws.amazon.com/waf/) protects both CloudFront and API Gateway with three AWS managed rule groups (IP reputation list, common rule set, known bad inputs) and a per-IP rate-based rule that blocks any source IP exceeding 600 requests in a 5-minute window. The rate rule is per-client and mitigates denial-of-wallet against the Bedrock-backed endpoint, complementing the global API Gateway usage plan.
+- CloudFront returns security response headers on the web app: HSTS (1 year, `includeSubDomains`, `preload`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy`, and a Content-Security-Policy. These headers apply to the SPA only, not to `/api/*` responses.
+- Single-page-app routing is handled by a CloudFront Function scoped to the web app behavior. `/api/*` error status codes (including WAF blocks and rate-limit responses) are passed through unchanged, so the frontend and the MCP client see real errors instead of a masked `200`.
 - All traffic is encrypted in transit (HTTPS enforced, TLS 1.2 minimum).
 - S3 buckets have public access fully blocked; access is only through CloudFront Origin Access Control (OAC).
-- Lambda execution roles follow least privilege — scoped to specific Bedrock model ARNs and DynamoDB table.
+- Lambda execution roles are scoped to `bedrock-agentcore:InvokeAgentRuntime` against the specific runtime ARN, plus `secretsmanager:GetSecretValue` on the single origin-verification secret. Lambdas have no direct Bedrock or IAM Access Analyzer permissions.
+- Each AgentCore Runtime has its own execution role scoped to the specific Bedrock model ARN, the inference profile, and `access-analyzer:ValidatePolicy`. The runtime trust policy uses confused-deputy protection (`aws:SourceAccount` + `aws:SourceArn` conditions).
 - API Gateway has a usage plan with rate limiting (10 req/s) and daily quota (1,000 requests).
 - All requests are logged to DynamoDB for audit trail and to CloudWatch for observability.
-- X-Ray tracing is enabled on Lambda and API Gateway.
+- X-Ray tracing is enabled on Lambda and API Gateway. AgentCore Runtime emits its own observability traces.
+
+### Region
+
+The stack deploys to whatever region your AWS CLI profile targets. Bedrock, IAM Access Analyzer, and the AgentCore Runtimes all use the deploy region — no region is hardcoded. Confirm that Claude Sonnet 4.5 (the `us.anthropic.claude-sonnet-4-5-20250929-v1:0` inference profile) is available in your target region before deploying.
 
 ## Implementation Guide
 
@@ -64,6 +71,7 @@ The solution is deployed using [AWS CDK](https://aws.amazon.com/cdk/). Amazon Be
 - Python 3.13+
 - Node.js 18+
 - AWS CDK CLI (`npm install -g aws-cdk@latest`)
+- [`uv`](https://docs.astral.sh/uv/) — used by CDK during synth to package the AgentCore Runtime agents (arm64 wheels). Install with `brew install uv` on macOS or follow the official guide.
 - AWS CLI configured with appropriate credentials
 
 ### One-time setup
@@ -102,18 +110,48 @@ pip install -r backend/requirements-test.txt
 python -m pytest backend/tests/ -v
 ```
 
-## Cost Considerations
+## Cost Estimate
 
-This solution uses several AWS services that may incur costs:
+The figures below are estimates for `us-east-1`, list price, taxes excluded, as of May 2026. Verify against the linked pricing pages before relying on them. Two usage tiers are modeled: a low-traffic internal tool (1,000 requests/month) and a moderate one (10,000 requests/month). Each request is assumed to use about 2,000 input and 1,500 output tokens — a system prompt plus a policy or description, and a markdown response.
 
-- **Amazon Bedrock** — Charged per input/output token. Claude Sonnet 4.5 pricing applies. Each policy analysis or generation typically uses 1,000–3,000 tokens. See [Amazon Bedrock pricing](https://aws.amazon.com/bedrock/pricing/).
-- **AWS Lambda** — Charged per request and compute duration. The free tier includes 1 million requests/month.
-- **Amazon DynamoDB** — On-demand pricing for audit trail writes. Minimal cost for typical usage.
-- **Amazon CloudFront** — Charged per request and data transfer. The free tier includes 1 TB/month.
-- **AWS WAFv2** — Charged per web ACL, per rule, and per million requests inspected.
-- **IAM Access Analyzer** — `ValidatePolicy` API calls are free.
+### Fixed monthly cost (independent of traffic)
 
-For a demo or low-traffic internal tool, expect costs under $5/month excluding Bedrock usage. Bedrock costs depend on the volume of policy analyses and generations.
+These resources cost the same whether the portal serves 10 requests or 10,000.
+
+| Service | Driver | Estimated monthly cost |
+|---|---|---|
+| [AWS WAFv2](https://aws.amazon.com/waf/pricing/) | 2 web ACLs (CloudFront + API Gateway) × ($5 ACL + 3 managed rule groups + 1 rate rule) | ~$18 |
+| [AWS Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/) | 1 origin-verification secret | ~$0.40 |
+| [Amazon CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) | 1 dashboard + 3 alarms | ~$3 |
+| **Fixed subtotal** | | **~$21** |
+
+WAF is the dominant fixed cost. Removing the second (REGIONAL) web ACL on API Gateway roughly halves the WAF line if you accept CloudFront-only protection.
+
+### Variable cost by usage tier
+
+| Service | 1,000 req/month | 10,000 req/month |
+|---|---|---|
+| [Amazon Bedrock](https://aws.amazon.com/bedrock/pricing/) — Claude Sonnet 4.5 ($3.00/M input, $15.00/M output) | ~$28 | ~$285 |
+| [Amazon Bedrock AgentCore Runtime](https://aws.amazon.com/bedrock/agentcore/pricing/) — active CPU/memory, billed per second (no charge during LLM I/O wait) | a few dollars | a few dollars |
+| [Amazon API Gateway](https://aws.amazon.com/api-gateway/pricing/) — REST, $3.50/M requests | <$0.01 | ~$0.04 |
+| [AWS Lambda](https://aws.amazon.com/lambda/pricing/) — thin adapters, within the 1M-request free tier | $0 | $0 |
+| [Amazon DynamoDB](https://aws.amazon.com/dynamodb/pricing/) — on-demand audit writes | <$0.01 | ~$0.02 |
+| [Amazon CloudFront](https://aws.amazon.com/cloudfront/pricing/) — within the 1 TB/month free tier | $0 | $0 |
+| [IAM Access Analyzer](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html) — `ValidatePolicy` | $0 | $0 |
+| **Variable subtotal** | **~$30** | **~$290** |
+
+### Total
+
+| Tier | Estimated monthly total |
+|---|---|
+| Low traffic (1,000 req/month) | **~$50** |
+| Moderate traffic (10,000 req/month) | **~$310** |
+
+Bedrock token usage dominates the bill at every tier. To control it: shorten the system prompts in the agents, cap conversation history (already limited to 20 messages), and route low-stakes turns to a smaller model if you add one. The AgentCore Runtime line stays small because billing pauses during the LLM I/O wait, which is most of each request.
+
+Two notes on accuracy:
+- The AgentCore Runtime per-second CPU and memory rates are consumption-based and not stated as a single unit price here — confirm the current rate on the [AgentCore pricing page](https://aws.amazon.com/bedrock/agentcore/pricing/). For this low-concurrency workload the cost is minor relative to Bedrock.
+- New AWS accounts receive up to $200 in AWS Free Tier credits (applicable to AgentCore and other eligible services), which can offset the first months.
 
 ## Cleanup
 
@@ -124,6 +162,35 @@ cdk destroy --app "python cdk/app.py" [--profile profilename]
 ```
 
 This will delete all resources created by the stack. Note that the DynamoDB audit table and the S3 logging bucket have `RemovalPolicy.RETAIN` and will not be deleted automatically — remove them manually from the AWS console if no longer needed.
+
+## MCP Server Integration
+
+The repository includes an [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server in `mcp-server/` so agents like Claude Desktop, Kiro, or Cursor can use the deployed assistant directly. Two tools are exposed:
+
+- `analyze_iam_policy(policy, lang)` — returns the markdown analysis plus IAM Access Analyzer findings.
+- `generate_iam_policy(description, lang)` — returns either a generated policy with explanation, or a refusal asking for more specifics.
+
+The server is a thin client over the deployed CloudFront URL — no extra credentials are required.
+
+```bash
+pip install -e ./mcp-server
+export POLICY_ASSISTANT_URL=https://dXXXXXXXX.cloudfront.net
+```
+
+Example Claude Desktop config:
+
+```json
+{
+  "mcpServers": {
+    "policy-security-assistant": {
+      "command": "policy-security-assistant-mcp",
+      "env": { "POLICY_ASSISTANT_URL": "https://dXXXXXXXX.cloudfront.net" }
+    }
+  }
+}
+```
+
+Today the MCP server runs locally over stdio. A future release will add a remote streamable-HTTP transport on the same CloudFront distribution, with API-key auth via the existing API Gateway usage plan. See [`mcp-server/README.md`](./mcp-server/README.md) for details.
 
 ## Conclusion
 
