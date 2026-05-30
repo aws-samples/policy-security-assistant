@@ -26,6 +26,8 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from .agent_runtime import AgentRuntime
+
 # Header name used to verify requests come through CloudFront.
 # The secret value is stored in Secrets Manager (see stack init).
 ORIGIN_VERIFY_HEADER = "x-origin-verify"
@@ -37,7 +39,17 @@ class SecurityAssistantStack(Stack):
 
         # ── Origin verify secret (stable across deploys) ──
         # Stored in Secrets Manager so the value is generated once and reused
-        # on subsequent deploys. Lambda reads it at runtime.
+        # on subsequent deploys.
+        #
+        # Two consumers, two access patterns:
+        #  - Lambda adapters read the secret at runtime via GetSecretValue
+        #    (ORIGIN_VERIFY_SECRET_ARN below). The plaintext value is never
+        #    baked into the Lambda environment.
+        #  - CloudFront injects the secret as a static custom origin header.
+        #    CloudFront cannot read Secrets Manager at request time, so the
+        #    literal value must live in the distribution config. This is the
+        #    standard CloudFront→API Gateway origin-verification pattern; the
+        #    value is only readable with cloudfront:GetDistributionConfig.
         origin_secret = secretsmanager.Secret(
             self, "OriginVerifySecret",
             description="Origin verification secret for CloudFront -> API Gateway",
@@ -47,11 +59,17 @@ class SecurityAssistantStack(Stack):
             ),
             removal_policy=RemovalPolicy.DESTROY,
         )
+        # Used only for the CloudFront custom origin header (unavoidable literal).
         origin_secret_value = origin_secret.secret_value.unsafe_unwrap()
 
         # ── DynamoDB Audit Table ──
+        # Note: the original "AuditTable" logical ID was rebuilt as "AuditTableV2"
+        # because the underlying physical table was deleted manually outside of
+        # CloudFormation, and CloudFormation could not update IAM policies that
+        # depended on the orphaned reference. The new table starts empty —
+        # historical audit data is not migrated.
         audit_table = dynamodb.Table(
-            self, "AuditTable",
+            self, "AuditTableV2",
             partition_key=dynamodb.Attribute(name="request_id", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="timestamp", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -61,7 +79,30 @@ class SecurityAssistantStack(Stack):
             ),
         )
 
-        # ── Analyze Policy Lambda ──
+        # ── AgentCore Runtimes (deployed via direct code zip — no Docker) ──
+        # Step 3 of the migration: runtimes live alongside the existing Lambdas.
+        # Lambdas continue to serve traffic; the runtimes are deployed but
+        # not yet wired into API Gateway. Step 4 will swap the Lambdas to
+        # adapters that invoke these runtimes.
+        #
+        # bedrock_region is omitted on purpose — AgentRuntime defaults it to the
+        # stack deploy region (Stack.of(self).region), so the solution works in
+        # any region rather than being pinned to us-east-1.
+        analyze_agent = AgentRuntime(
+            self, "AnalyzePolicyAgent",
+            agent_name="analyze_policy",
+            runtime_name="policy_security_analyze",
+            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        )
+
+        generate_agent = AgentRuntime(
+            self, "GeneratePolicyAgent",
+            agent_name="generate_policy",
+            runtime_name="policy_security_generate",
+            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        )
+
+        # ── Analyze Policy Lambda (thin adapter → AgentCore Runtime) ──
         analyze_fn = lambda_.Function(
             self, "AnalyzePolicyFn",
             runtime=lambda_.Runtime.PYTHON_3_13,
@@ -74,10 +115,10 @@ class SecurityAssistantStack(Stack):
             tracing=lambda_.Tracing.ACTIVE,
             environment={
                 "AUDIT_TABLE_NAME": audit_table.table_name,
-                "MODEL_ID": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                "BEDROCK_REGION": "us-east-1",
+                "AGENT_RUNTIME_ARN": analyze_agent.runtime_arn,
+                "AGENT_REGION": Stack.of(self).region,
                 "ORIGIN_VERIFY_HEADER": ORIGIN_VERIFY_HEADER,
-                "ORIGIN_VERIFY_SECRET": origin_secret_value,
+                "ORIGIN_VERIFY_SECRET_ARN": origin_secret.secret_arn,
                 # ALLOWED_ORIGIN is set via add_environment after the CloudFront
                 # distribution is created (circular dependency workaround).
             },
@@ -88,18 +129,16 @@ class SecurityAssistantStack(Stack):
             ),
         )
         audit_table.grant_write_data(analyze_fn)
+        origin_secret.grant_read(analyze_fn)
         analyze_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["bedrock:InvokeModel"],
+            actions=["bedrock-agentcore:InvokeAgentRuntime"],
             resources=[
-                "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                f"arn:aws:bedrock:*:{Stack.of(self).account}:inference-profile/us.anthropic.*",
+                analyze_agent.runtime_arn,
+                f"{analyze_agent.runtime_arn}/*",
             ],
         ))
-        analyze_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["access-analyzer:ValidatePolicy"], resources=["*"],
-        ))
 
-        # ── Generate Policy Lambda ──
+        # ── Generate Policy Lambda (thin adapter → AgentCore Runtime) ──
         generate_fn = lambda_.Function(
             self, "GeneratePolicyFn",
             runtime=lambda_.Runtime.PYTHON_3_13,
@@ -112,10 +151,10 @@ class SecurityAssistantStack(Stack):
             tracing=lambda_.Tracing.ACTIVE,
             environment={
                 "AUDIT_TABLE_NAME": audit_table.table_name,
-                "MODEL_ID": "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                "BEDROCK_REGION": "us-east-1",
+                "AGENT_RUNTIME_ARN": generate_agent.runtime_arn,
+                "AGENT_REGION": Stack.of(self).region,
                 "ORIGIN_VERIFY_HEADER": ORIGIN_VERIFY_HEADER,
-                "ORIGIN_VERIFY_SECRET": origin_secret_value,
+                "ORIGIN_VERIFY_SECRET_ARN": origin_secret.secret_arn,
             },
             log_group=logs.LogGroup(
                 self, "GeneratePolicyLogGroup",
@@ -124,15 +163,13 @@ class SecurityAssistantStack(Stack):
             ),
         )
         audit_table.grant_write_data(generate_fn)
+        origin_secret.grant_read(generate_fn)
         generate_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["bedrock:InvokeModel"],
+            actions=["bedrock-agentcore:InvokeAgentRuntime"],
             resources=[
-                "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
-                f"arn:aws:bedrock:*:{Stack.of(self).account}:inference-profile/us.anthropic.*",
+                generate_agent.runtime_arn,
+                f"{generate_agent.runtime_arn}/*",
             ],
-        ))
-        generate_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["access-analyzer:ValidatePolicy"], resources=["*"],
         ))
 
         # ── API Gateway ──
@@ -211,6 +248,75 @@ class SecurityAssistantStack(Stack):
         # ── CloudFront WAF ──
         cloudfront_waf = self._create_waf_web_acl("CloudFrontWAF", "CLOUDFRONT")
 
+        # ── Security response headers (change: HSTS, CSP, anti-clickjacking) ──
+        # Applied to the SPA (default) behavior only. The API behavior keeps the
+        # CORS headers the Lambda sets; a CSP on JSON responses is not useful and
+        # a managed CORS policy here would conflict with the adapter's headers.
+        # CSP notes:
+        #  - 'unsafe-inline' in style-src is required for the inline style={{...}}
+        #    attributes used in the React components.
+        #  - connect-src 'self' covers fetch() to /api/* (same CloudFront origin).
+        security_headers = cloudfront.ResponseHeadersPolicy(
+            self, "SecurityHeadersPolicy",
+            response_headers_policy_name=f"{self.stack_name}-SecurityHeaders",
+            comment="HSTS, CSP, and anti-clickjacking headers for the SPA",
+            security_headers_behavior=cloudfront.ResponseSecurityHeadersBehavior(
+                strict_transport_security=cloudfront.ResponseHeadersStrictTransportSecurity(
+                    access_control_max_age=Duration.days(365),
+                    include_subdomains=True,
+                    preload=True,
+                    override=True,
+                ),
+                content_type_options=cloudfront.ResponseHeadersContentTypeOptions(override=True),
+                frame_options=cloudfront.ResponseHeadersFrameOptions(
+                    frame_option=cloudfront.HeadersFrameOption.DENY,
+                    override=True,
+                ),
+                referrer_policy=cloudfront.ResponseHeadersReferrerPolicy(
+                    referrer_policy=cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+                    override=True,
+                ),
+                content_security_policy=cloudfront.ResponseHeadersContentSecurityPolicy(
+                    content_security_policy=(
+                        "default-src 'self'; "
+                        "script-src 'self'; "
+                        "style-src 'self' 'unsafe-inline'; "
+                        "img-src 'self' data:; "
+                        "font-src 'self'; "
+                        "connect-src 'self'; "
+                        "object-src 'none'; "
+                        "base-uri 'self'; "
+                        "frame-ancestors 'none'"
+                    ),
+                    override=True,
+                ),
+            ),
+        )
+
+        # ── SPA routing function (change: stop masking /api/* errors) ──
+        # Previously distribution-level error_responses mapped 403/404 -> 200
+        # index.html for EVERY behavior, including /api/*. That turned WAF blocks
+        # and real API errors into HTML 200s, breaking the MCP client and the
+        # frontend's error handling. This viewer-request function is attached to
+        # the SPA (default) behavior only, so /api/* status codes pass through
+        # untouched. Requests without a file extension are rewritten to
+        # /index.html for client-side routing.
+        spa_routing_fn = cloudfront.Function(
+            self, "SpaRoutingFunction",
+            code=cloudfront.FunctionCode.from_inline(
+                "function handler(event) {\n"
+                "  var request = event.request;\n"
+                "  var uri = request.uri;\n"
+                "  if (uri === '/' || uri.indexOf('.') === -1) {\n"
+                "    request.uri = '/index.html';\n"
+                "  }\n"
+                "  return request;\n"
+                "}\n"
+            ),
+            runtime=cloudfront.FunctionRuntime.JS_2_0,
+            comment="SPA fallback routing for the default behavior only",
+        )
+
         # ── CloudFront Distribution (two origins: S3 + API Gateway) ──
         # API origin with secret header verification
         api_origin = origins.HttpOrigin(
@@ -225,6 +331,13 @@ class SecurityAssistantStack(Stack):
             default_behavior=cloudfront.BehaviorOptions(
                 origin=origins.S3BucketOrigin.with_origin_access_control(website_bucket),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                response_headers_policy=security_headers,
+                function_associations=[
+                    cloudfront.FunctionAssociation(
+                        function=spa_routing_fn,
+                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
+                    ),
+                ],
             ),
             additional_behaviors={
                 "/api/*": cloudfront.BehaviorOptions(
@@ -238,16 +351,9 @@ class SecurityAssistantStack(Stack):
             default_root_object="index.html",
             minimum_protocol_version=cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
             web_acl_id=cloudfront_waf.attr_arn,
-            error_responses=[
-                cloudfront.ErrorResponse(
-                    http_status=403, response_page_path="/index.html",
-                    response_http_status=200, ttl=Duration.seconds(0),
-                ),
-                cloudfront.ErrorResponse(
-                    http_status=404, response_page_path="/index.html",
-                    response_http_status=200, ttl=Duration.seconds(0),
-                ),
-            ],
+            # No distribution-level error_responses: SPA routing is handled by the
+            # viewer-request function above, scoped to the default behavior. This
+            # keeps /api/* error status codes intact for the MCP client and frontend.
         )
 
         # ── Deploy Frontend to S3 ──
@@ -309,15 +415,42 @@ class SecurityAssistantStack(Stack):
         CfnOutput(self, "ApiURL", value=api.url)
         CfnOutput(self, "DashboardURL",
                   value=f"https://console.aws.amazon.com/cloudwatch/home#dashboards:name=SecurityAssistant-v2")
+        CfnOutput(self, "AnalyzeAgentArn", value=analyze_agent.runtime_arn,
+                  description="ARN of the AgentCore Runtime for policy analysis")
+        CfnOutput(self, "GenerateAgentArn", value=generate_agent.runtime_arn,
+                  description="ARN of the AgentCore Runtime for policy generation")
 
     # ── Helper: WAF WebACL ──
     def _create_waf_web_acl(self, id: str, scope: str) -> wafv2.CfnWebACL:
+        # Per-IP rate limit (change: denial-of-wallet protection).
+        # WAF evaluates the count over a trailing 5-minute window. 600 requests
+        # per IP per 5 min (~2 req/s sustained) sits well above normal
+        # interactive use but blocks scripted abuse of the public LLM endpoint.
+        # This is per-client, unlike the global API Gateway usage plan.
+        RATE_LIMIT_PER_IP = 600
+
+        rate_rule = wafv2.CfnWebACL.RuleProperty(
+            name="RateLimitPerIP",
+            priority=10,
+            action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+            statement=wafv2.CfnWebACL.StatementProperty(
+                rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
+                    limit=RATE_LIMIT_PER_IP,
+                    aggregate_key_type="IP",
+                ),
+            ),
+            visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                sampled_requests_enabled=True, cloud_watch_metrics_enabled=True,
+                metric_name=f"{id}RateLimitMetric",
+            ),
+        )
+
         managed_rules = [
             ("AWSManagedRulesAmazonIpReputationList", 0),
             ("AWSManagedRulesCommonRuleSet", 1),
             ("AWSManagedRulesKnownBadInputsRuleSet", 2),
         ]
-        rules = []
+        rules = [rate_rule]
         for name, priority in managed_rules:
             rules.append(wafv2.CfnWebACL.RuleProperty(
                 name=name, priority=priority,

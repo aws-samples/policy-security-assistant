@@ -1,0 +1,10 @@
+[project]
+name = "analyze-policy-agent"
+version = "1.0.0"
+description = "AgentCore Runtime agent that analyzes AWS IAM policies for least-privilege compliance."
+requires-python = ">=3.13"
+dependencies = [
+    "bedrock-agentcore>=1.9.1",
+    "strands-agents>=1.0.0,<2.0.0",
+    "boto3>=1.35.0",
+]
