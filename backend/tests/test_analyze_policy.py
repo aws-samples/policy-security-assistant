@@ -102,6 +102,52 @@ def test_followup_translates_history_to_strands_format():
     ]
 
 
+def test_followup_passes_through_revalidated_findings():
+    """When a follow-up re-validates an updated policy, the adapter surfaces
+    aa_validated and the fresh findings to the frontend."""
+    agent_payload = {
+        "message": "Updated policy, score 8/10",
+        "aa_findings": [{"type": "SUGGESTION", "issueCode": "EMPTY_ARRAY_ACTION"}],
+        "aa_validated": True,
+    }
+    mod, mock_ac, _ = load_lambda("analyze_policy", agent_payload=agent_payload)
+
+    event = make_event({
+        "policy": SAMPLE_POLICY, "message": "fix issue #1", "lang": "en",
+        "messages": [
+            {"role": "user", "content": "Analyze this policy"},
+            {"role": "assistant", "content": "## Score 3/10"},
+        ],
+    })
+    result = mod.lambda_handler(event, None)
+
+    assert result["statusCode"] == 200
+    body = json.loads(result["body"])
+    assert body["aa_validated"] is True
+    assert body["aa_findings"][0]["issueCode"] == "EMPTY_ARRAY_ACTION"
+
+
+def test_followup_question_reports_aa_not_validated():
+    """A plain follow-up question (agent returns aa_validated False) surfaces
+    aa_validated=False so the UI hides the findings panel."""
+    agent_payload = {"message": "It is risky because...", "aa_findings": [], "aa_validated": False}
+    mod, mock_ac, _ = load_lambda("analyze_policy", agent_payload=agent_payload)
+
+    event = make_event({
+        "policy": SAMPLE_POLICY, "message": "why is it risky?", "lang": "en",
+        "messages": [
+            {"role": "user", "content": "Analyze this policy"},
+            {"role": "assistant", "content": "## Score 3/10"},
+        ],
+    })
+    result = mod.lambda_handler(event, None)
+
+    assert result["statusCode"] == 200
+    body = json.loads(result["body"])
+    assert body["aa_validated"] is False
+    assert body["aa_findings"] == []
+
+
 def test_history_caps_per_message_size():
     mod, mock_ac, _ = load_lambda("analyze_policy", agent_payload={"message": "ok", "aa_findings": []})
 
@@ -160,7 +206,7 @@ def test_cors_headers_on_error():
     mod, _, _ = load_lambda("analyze_policy")
     result = mod.lambda_handler(make_event({"policy": "", "lang": "en"}), None)
     assert result["headers"]["Access-Control-Allow-Origin"] == "*"
-    assert "X-Api-Key" in result["headers"]["Access-Control-Allow-Headers"]
+    assert result["headers"]["Access-Control-Allow-Headers"] == "Content-Type"
 
 
 def test_cors_headers_on_success():

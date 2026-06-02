@@ -30,7 +30,32 @@ interface ChatMessage {
   policy?: string;
   explanation?: string;
   aa_findings?: Finding[];
+  score?: number; // parsed compliance score (analyze tab), 0–10
   isInitialPolicy?: boolean; // marks the first message with the policy textarea
+}
+
+// Extract the compliance score (the "X/10" the agent emits under
+// "## Compliance Score") from the assistant's markdown. Prefers the value that
+// follows a "Compliance Score" heading; falls back to the first "N/10" found —
+// which is the score line near the top even when the heading is translated.
+function parseScore(text: string): number | undefined {
+  if (!text) return undefined;
+  const section = text.match(
+    /compliance score[^\n]*\n+\s*\**\s*(\d+(?:\.\d+)?)\s*\/\s*10/i
+  );
+  const m = section ?? text.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+  if (!m) return undefined;
+  const n = parseFloat(m[1]);
+  if (!Number.isFinite(n) || n < 0 || n > 10) return undefined;
+  return n;
+}
+
+// Color band for the score bubble. Tuned for a 1–10 least-privilege scale:
+// below 5 is poor (red), 5–7 is moderate (amber), 8 and up is good (green).
+function scoreClass(score: number): string {
+  if (score < 5) return "score-low";
+  if (score < 8) return "score-mid";
+  return "score-high";
 }
 
 export default function App() {
@@ -84,15 +109,15 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ policy: analyzePolicy, lang }),
       });
-      let data = await res.json();
+      const data = await res.json();
       if (!res.ok) { setAnalyzeError(data.error || `Request failed (${res.status})`); return; }
-      if (typeof data.body === "string") { data = JSON.parse(data.body); }
 
       const assistantMsg: ChatMessage = {
         role: "assistant",
         content: data.message,
         explanation: data.message,
         aa_findings: data.aa_findings || [],
+        score: parseScore(data.message),
       };
       setAnalyzeMsgs([...updated, assistantMsg]);
     } catch {
@@ -132,15 +157,22 @@ export default function App() {
           messages: apiHistory,
         }),
       });
-      let data = await res.json();
+      const data = await res.json();
       if (!res.ok) { setAnalyzeError(data.error || `Request failed (${res.status})`); return; }
-      if (typeof data.body === "string") { data = JSON.parse(data.body); }
 
       const assistantMsg: ChatMessage = {
         role: "assistant",
         content: data.message,
         explanation: data.message,
+        score: parseScore(data.message),
       };
+      // Surface IAM Access Analyzer findings only when validation actually ran
+      // this turn (i.e., the agent returned an updated policy). A plain
+      // follow-up question leaves aa_validated false, so we don't render a
+      // misleading "No issues" panel for it.
+      if (data.aa_validated) {
+        assistantMsg.aa_findings = data.aa_findings || [];
+      }
       setAnalyzeMsgs([...updated, assistantMsg]);
     } catch {
       setAnalyzeError("Failed to connect to the API. Please try again.");
@@ -155,6 +187,15 @@ export default function App() {
     setAnalyzeError("");
     setAnalyzeSubmitted(false);
   };
+
+  // Latest score across the analyze conversation — pinned in the header so it
+  // stays visible while the message list scrolls.
+  const latestScore = (() => {
+    for (let i = analyzeMsgs.length - 1; i >= 0; i--) {
+      if (analyzeMsgs[i].score !== undefined) return analyzeMsgs[i].score;
+    }
+    return undefined;
+  })();
 
   // ── Generate: send message ──
   const handleGenerate = async (e: React.FormEvent) => {
@@ -179,9 +220,8 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ description: genInput, lang, messages: apiHistory }),
       });
-      let data = await res.json();
+      const data = await res.json();
       if (!res.ok) { setGenError(data.error || `Request failed (${res.status})`); return; }
-      if (typeof data.body === "string") { try { data = JSON.parse(data.body); } catch {/* */} }
 
       const assistantMsg: ChatMessage = {
         role: "assistant",
@@ -214,12 +254,18 @@ export default function App() {
   // ── Shared chat message renderer ──
   const renderAssistantMsg = (msg: ChatMessage, tabType: Tab) => (
     <>
+      {msg.score !== undefined && (
+        <div className={`score-bubble ${scoreClass(msg.score)}`}>
+          <span className="score-bubble-label">Compliance score</span>
+          <span className="score-bubble-value">{msg.score}<span className="score-bubble-max">/10</span></span>
+        </div>
+      )}
       {msg.explanation && (
         <div className="chat-explanation">
           <Markdown>{msg.explanation}</Markdown>
         </div>
       )}
-      {msg.aa_findings !== undefined && (msg.aa_findings.length > 0 || msg.isInitialPolicy === undefined) && (
+      {msg.aa_findings !== undefined && (
         <Findings findings={msg.aa_findings} />
       )}
       {msg.policy && (
@@ -244,7 +290,7 @@ export default function App() {
     <div className="container">
       <header className="header">
         <h1>Policy Security Assistant</h1>
-        <p className="subtitle">Powered by Amazon Bedrock — Claude Sonnet 4.5</p>
+        <p className="subtitle">Powered by Amazon Bedrock — Claude Haiku 4.5</p>
       </header>
 
       <nav className="tabs" role="tablist">
@@ -296,7 +342,15 @@ export default function App() {
                 <p className="instructions">
                   Ask follow-up questions, request fixes, or ask to modify the policy.
                 </p>
-                <button className="btn-secondary" onClick={handleAnalyzeReset}>New analysis</button>
+                <div className="chat-header-actions">
+                  {latestScore !== undefined && (
+                    <span className={`score-chip ${scoreClass(latestScore)}`}
+                      title="Latest compliance score">
+                      {latestScore}<span className="score-chip-max">/10</span>
+                    </span>
+                  )}
+                  <button className="btn-secondary" onClick={handleAnalyzeReset}>New analysis</button>
+                </div>
               </div>
 
               <div className="chat-container">

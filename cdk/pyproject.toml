@@ -1,0 +1,10 @@
+[project]
+name = "security-assistant-cdk"
+version = "2.0.0"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The CDK app modules (app.py, stacks/) live at the cdk/ root, so the test
+# process must be able to `import stacks...` from there.
+pythonpath = ["."]

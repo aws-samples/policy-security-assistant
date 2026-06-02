@@ -4,7 +4,24 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that 
 
 The server is a thin client over the deployed CloudFront URL. CloudFront fronts the API Gateway with a secret origin header and WAF rate limits, so no extra credentials are needed in the MCP client — only the public URL.
 
-The deployed assistant runs as Amazon Bedrock AgentCore Runtimes (Strands Agents + Claude Sonnet 4.5) behind thin Lambda adapters, but the MCP server does not need to know that — it consumes the same REST API regardless of how the backend evolves.
+The deployed assistant runs as Amazon Bedrock AgentCore Runtimes (Strands Agents + Claude Haiku 4.5) behind thin Lambda adapters, but the MCP server does not need to know that — it consumes the same REST API regardless of how the backend evolves.
+
+## Table of Contents
+
+- [Demo](#demo)
+- [Tools](#tools)
+- [Transports](#transports)
+- [Install](#install)
+- [Configure](#configure)
+  - [Claude Desktop](#claude-desktop)
+  - [Kiro / Cursor / generic clients](#kiro--cursor--generic-clients)
+- [Development](#development)
+- [Roadmap](#roadmap)
+- [Security notes](#security-notes)
+
+## Demo
+
+![MCP server demo](../images/mcp.gif)
 
 ## Tools
 
@@ -13,7 +30,7 @@ The deployed assistant runs as Amazon Bedrock AgentCore Runtimes (Strands Agents
 | `analyze_iam_policy` | `policy` (JSON string), `lang` (`en` \| `es` \| `pt`) | `{analysis, aa_findings, request_id}` |
 | `generate_iam_policy` | `description` (string), `lang` (`en` \| `es` \| `pt`) | `{safe: true, policy, explanation, aa_findings, request_id}` or `{safe: false, message, request_id}` |
 
-`analysis` is a Markdown response from Claude Sonnet 4.5 (compliance score, issues, recommended improvements). `aa_findings` is the structured output of IAM Access Analyzer `ValidatePolicy`.
+`analysis` is a Markdown response from Claude Haiku 4.5 (compliance score, issues, recommended improvements). `aa_findings` is the structured output of IAM Access Analyzer `ValidatePolicy`.
 
 ## Transports
 
@@ -91,11 +108,11 @@ npx -y @modelcontextprotocol/inspector \
 ## Roadmap
 
 - v0.1 (this release): stdio transport, two tools.
-- v0.2: remote streamable-HTTP transport on `/mcp` of the same CloudFront distribution, with API-key auth via the existing API Gateway usage plan.
+- v0.2: remote streamable-HTTP transport on `/mcp` of the same CloudFront distribution, with API-key auth backed by an API Gateway usage plan (added alongside that change).
 - v0.3: optional `validate_iam_policy` tool that runs only IAM Access Analyzer (no Bedrock, no token cost).
 
 ## Security notes
 
-- The client never sends credentials. All trust is delegated to CloudFront + WAF on the upstream API. WAF enforces a per-IP rate limit (600 requests / 5 min) in addition to the global API Gateway usage plan, so abusive clients are throttled at the edge.
+- The client never sends credentials. All trust is delegated to CloudFront + WAF on the upstream API. WAF enforces a per-IP rate limit (600 requests / 5 min) on top of API Gateway's account-wide stage throttling, so abusive clients are throttled at the edge.
 - Input size limits enforced upstream: 50 KB policy, 5 KB description.
 - The server validates that `policy` is parseable JSON before the network round-trip.

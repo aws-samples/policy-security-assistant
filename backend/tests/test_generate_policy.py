@@ -120,4 +120,4 @@ def test_cors_headers():
     mod, _, _ = load_lambda("generate_policy")
     result = mod.lambda_handler(make_event({"description": "", "lang": "en"}), None)
     assert result["headers"]["Access-Control-Allow-Origin"] == "*"
-    assert "X-Api-Key" in result["headers"]["Access-Control-Allow-Headers"]
+    assert result["headers"]["Access-Control-Allow-Headers"] == "Content-Type"

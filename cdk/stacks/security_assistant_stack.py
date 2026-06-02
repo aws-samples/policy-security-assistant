@@ -1,11 +1,10 @@
-"""CDK Stack for Policy Security Assistant v2.
+"""CDK Stack for Policy Security Assistant.
 
 Author: Hernan Fernandez Retamal
 """
 
 import os
 
-import aws_cdk as cdk
 from aws_cdk import (
     Duration,
     RemovalPolicy,
@@ -63,13 +62,8 @@ class SecurityAssistantStack(Stack):
         origin_secret_value = origin_secret.secret_value.unsafe_unwrap()
 
         # ── DynamoDB Audit Table ──
-        # Note: the original "AuditTable" logical ID was rebuilt as "AuditTableV2"
-        # because the underlying physical table was deleted manually outside of
-        # CloudFormation, and CloudFormation could not update IAM policies that
-        # depended on the orphaned reference. The new table starts empty —
-        # historical audit data is not migrated.
         audit_table = dynamodb.Table(
-            self, "AuditTableV2",
+            self, "AuditTable",
             partition_key=dynamodb.Attribute(name="request_id", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="timestamp", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -80,26 +74,23 @@ class SecurityAssistantStack(Stack):
         )
 
         # ── AgentCore Runtimes (deployed via direct code zip — no Docker) ──
-        # Step 3 of the migration: runtimes live alongside the existing Lambdas.
-        # Lambdas continue to serve traffic; the runtimes are deployed but
-        # not yet wired into API Gateway. Step 4 will swap the Lambdas to
-        # adapters that invoke these runtimes.
-        #
-        # bedrock_region is omitted on purpose — AgentRuntime defaults it to the
-        # stack deploy region (Stack.of(self).region), so the solution works in
-        # any region rather than being pinned to us-east-1.
+        # The agents call Bedrock + IAM Access Analyzer in the stack deploy
+        # region (us-east-1, see cdk/app.py). bedrock_region is omitted so
+        # AgentRuntime defaults it to Stack.of(self).region — which is us-east-1
+        # here. The model is the US cross-region inference profile (us.anthropic.*),
+        # which is why the stack targets a US region.
         analyze_agent = AgentRuntime(
             self, "AnalyzePolicyAgent",
             agent_name="analyze_policy",
             runtime_name="policy_security_analyze",
-            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
         )
 
         generate_agent = AgentRuntime(
             self, "GeneratePolicyAgent",
             agent_name="generate_policy",
             runtime_name="policy_security_generate",
-            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
         )
 
         # ── Analyze Policy Lambda (thin adapter → AgentCore Runtime) ──
@@ -110,7 +101,11 @@ class SecurityAssistantStack(Stack):
             code=lambda_.Code.from_asset(
                 os.path.join(os.path.dirname(__file__), "..", "..", "backend", "lambda", "analyze_policy")
             ),
-            timeout=Duration.seconds(60),
+            # Aligned with the API Gateway REST integration ceiling (29s). The
+            # adapter's only slow call is invoke_agent_runtime; if the agent
+            # exceeds 29s the integration returns 504, so a longer Lambda
+            # timeout would only keep billing after the client already gave up.
+            timeout=Duration.seconds(29),
             memory_size=512,
             tracing=lambda_.Tracing.ACTIVE,
             environment={
@@ -146,7 +141,8 @@ class SecurityAssistantStack(Stack):
             code=lambda_.Code.from_asset(
                 os.path.join(os.path.dirname(__file__), "..", "..", "backend", "lambda", "generate_policy")
             ),
-            timeout=Duration.seconds(60),
+            # See AnalyzePolicyFn: aligned with the 29s API Gateway integration ceiling.
+            timeout=Duration.seconds(29),
             memory_size=512,
             tracing=lambda_.Tracing.ACTIVE,
             environment={
@@ -182,10 +178,20 @@ class SecurityAssistantStack(Stack):
         api = apigw.RestApi(
             self, "PolicySecurityAssistantApi",
             rest_api_name="PolicySecurityAssistantApi",
-            description="Policy Security Assistant v2 API",
+            description="Policy Security Assistant API",
             deploy_options=apigw.StageOptions(
                 stage_name="prod",
                 tracing_enabled=True,
+                # Stage-level (account-wide) throttling. Unlike a usage plan,
+                # whose throttle/quota are enforced PER API KEY, these
+                # MethodSettings apply to every request on the stage regardless
+                # of API keys — and this API issues none (api_key_required=False).
+                # This is the real global request-rate cap for anonymous traffic;
+                # the WAF per-IP rate rule (600/5min) is the per-client cap on top
+                # of it. Daily quotas are intentionally omitted: API Gateway can
+                # only enforce a quota per API key, so it would be a no-op here.
+                throttling_rate_limit=10,
+                throttling_burst_limit=20,
                 access_log_destination=apigw.LogGroupLogDestination(api_log_group),
                 access_log_format=apigw.AccessLogFormat.json_with_standard_fields(
                     caller=True, http_method=True, ip=True, protocol=True,
@@ -196,31 +202,31 @@ class SecurityAssistantStack(Stack):
             endpoint_types=[apigw.EndpointType.REGIONAL],
         )
 
-        # Usage plan for throttling (no API key required — origin header protects access)
-        usage_plan = api.add_usage_plan(
-            "UsagePlan",
-            name="SecurityAssistantUsagePlan",
-            throttle=apigw.ThrottleSettings(rate_limit=10, burst_limit=20),
-            quota=apigw.QuotaSettings(limit=1000, period=apigw.Period.DAY),
-        )
-        usage_plan.add_api_stage(stage=api.deployment_stage)
-
         # /api/security-assistant
+        # Integration timeout pinned to the REST API ceiling (29s). Raising it
+        # requires an account-level API Gateway quota increase; revisit with an
+        # async pattern if Claude turns routinely exceed 29s.
         api_resource = api.root.add_resource("api")
         security_resource = api_resource.add_resource("security-assistant")
-        security_resource.add_method("POST", apigw.LambdaIntegration(analyze_fn), api_key_required=False)
-        security_resource.add_cors_preflight(
-            allow_origins=["*"], allow_methods=["POST", "OPTIONS"],
-            allow_headers=["Content-Type"],
+        security_resource.add_method(
+            "POST",
+            apigw.LambdaIntegration(analyze_fn, timeout=Duration.seconds(29)),
+            api_key_required=False,
         )
 
         # /api/generate-policy
         generate_resource = api_resource.add_resource("generate-policy")
-        generate_resource.add_method("POST", apigw.LambdaIntegration(generate_fn), api_key_required=False)
-        generate_resource.add_cors_preflight(
-            allow_origins=["*"], allow_methods=["POST", "OPTIONS"],
-            allow_headers=["Content-Type"],
+        generate_resource.add_method(
+            "POST",
+            apigw.LambdaIntegration(generate_fn, timeout=Duration.seconds(29)),
+            api_key_required=False,
         )
+
+        # CORS preflight is registered after the CloudFront distribution is
+        # created (see below) so the preflight Access-Control-Allow-Origin can be
+        # pinned to the CloudFront origin — matching the Lambda's real responses
+        # instead of returning "*". Same circular-dependency workaround used for
+        # the Lambda ALLOWED_ORIGIN env var.
 
         # ── S3 Buckets ──
         logging_bucket = s3.Bucket(
@@ -246,6 +252,9 @@ class SecurityAssistantStack(Stack):
         )
 
         # ── CloudFront WAF ──
+        # scope=CLOUDFRONT is a global WAFv2 resource and can ONLY be created in
+        # us-east-1. This is why the stack is pinned to us-east-1 in cdk/app.py.
+        # Do not move this to a REGIONAL scope or another region.
         cloudfront_waf = self._create_waf_web_acl("CloudFrontWAF", "CLOUDFRONT")
 
         # ── Security response headers (change: HSTS, CSP, anti-clickjacking) ──
@@ -371,8 +380,26 @@ class SecurityAssistantStack(Stack):
         analyze_fn.add_environment("ALLOWED_ORIGIN", allowed_origin)
         generate_fn.add_environment("ALLOWED_ORIGIN", allowed_origin)
 
+        # CORS preflight, pinned to the CloudFront origin now that it is known.
+        # This matches the Access-Control-Allow-Origin the Lambda adapters return
+        # on real responses (ALLOWED_ORIGIN above) instead of returning "*", so
+        # the preflight and the actual response advertise the same locked origin.
+        for resource in (security_resource, generate_resource):
+            resource.add_cors_preflight(
+                allow_origins=[allowed_origin], allow_methods=["POST", "OPTIONS"],
+                allow_headers=["Content-Type"],
+            )
+
         # ── API WAF ──
-        api_waf = self._create_waf_web_acl("ApiWAF", "REGIONAL")
+        # REGIONAL ACL also carries the VerifyOriginHeader rule (origin_header +
+        # origin_secret) so direct hits to the public API Gateway endpoint that
+        # lack the CloudFront-injected secret are blocked at the WAF, before the
+        # Lambda. The CloudFront ACL above is created WITHOUT these args.
+        api_waf = self._create_waf_web_acl(
+            "ApiWAF", "REGIONAL",
+            origin_header=ORIGIN_VERIFY_HEADER,
+            origin_secret=origin_secret_value,
+        )
         wafv2.CfnWebACLAssociation(
             self, "ApiWafAssociation",
             resource_arn=api.deployment_stage.stage_arn,
@@ -399,7 +426,7 @@ class SecurityAssistantStack(Stack):
         cw.Alarm(self, "Api5xxAlarm", metric=api_5xx, threshold=5,
                  evaluation_periods=1, alarm_description="API 5xx errors exceeded 5 in 5 min")
 
-        dashboard = cw.Dashboard(self, "SecurityAssistantDashboard", dashboard_name="SecurityAssistant-v2")
+        dashboard = cw.Dashboard(self, "SecurityAssistantDashboard", dashboard_name="SecurityAssistant")
         dashboard.add_widgets(
             cw.GraphWidget(title="Analyze — Invocations", left=[lambda_invocations]),
             cw.GraphWidget(title="Analyze — Errors", left=[lambda_errors]),
@@ -414,19 +441,22 @@ class SecurityAssistantStack(Stack):
         CfnOutput(self, "WebsiteURL", value=f"https://{distribution.distribution_domain_name}")
         CfnOutput(self, "ApiURL", value=api.url)
         CfnOutput(self, "DashboardURL",
-                  value=f"https://console.aws.amazon.com/cloudwatch/home#dashboards:name=SecurityAssistant-v2")
+                  value=f"https://console.aws.amazon.com/cloudwatch/home?region=us-east-1#dashboards:name=SecurityAssistant")
         CfnOutput(self, "AnalyzeAgentArn", value=analyze_agent.runtime_arn,
                   description="ARN of the AgentCore Runtime for policy analysis")
         CfnOutput(self, "GenerateAgentArn", value=generate_agent.runtime_arn,
                   description="ARN of the AgentCore Runtime for policy generation")
 
     # ── Helper: WAF WebACL ──
-    def _create_waf_web_acl(self, id: str, scope: str) -> wafv2.CfnWebACL:
+    def _create_waf_web_acl(
+        self, id: str, scope: str,
+        origin_header: str | None = None, origin_secret: str | None = None,
+    ) -> wafv2.CfnWebACL:
         # Per-IP rate limit (change: denial-of-wallet protection).
         # WAF evaluates the count over a trailing 5-minute window. 600 requests
         # per IP per 5 min (~2 req/s sustained) sits well above normal
         # interactive use but blocks scripted abuse of the public LLM endpoint.
-        # This is per-client, unlike the global API Gateway usage plan.
+        # This is per-client, unlike the account-wide API Gateway stage throttling.
         RATE_LIMIT_PER_IP = 600
 
         rate_rule = wafv2.CfnWebACL.RuleProperty(
@@ -445,19 +475,88 @@ class SecurityAssistantStack(Stack):
             ),
         )
 
+        # Managed rules start at priority 1 so the REGIONAL ACL's origin-verify
+        # rule (priority 0, added below) evaluates first. WAF evaluates rules in
+        # ascending priority order.
         managed_rules = [
-            ("AWSManagedRulesAmazonIpReputationList", 0),
-            ("AWSManagedRulesCommonRuleSet", 1),
-            ("AWSManagedRulesKnownBadInputsRuleSet", 2),
+            ("AWSManagedRulesAmazonIpReputationList", 1),
+            ("AWSManagedRulesCommonRuleSet", 2),
+            ("AWSManagedRulesKnownBadInputsRuleSet", 3),
         ]
         rules = [rate_rule]
+
+        # Origin verification at the WAF edge (REGIONAL only).
+        # CloudFront injects `x-origin-verify: <secret>` into every request it
+        # forwards to API Gateway. API Gateway does NOT support CloudFront OAC,
+        # so it cannot identify the calling distribution — the secret header is
+        # the only signal that a request came through CloudFront. This rule
+        # BLOCKS any request whose header is absent or does not match the secret,
+        # stopping direct API Gateway hits at the WAF before they ever invoke the
+        # Lambda (saving the invocation cost the adapter check would otherwise
+        # incur). The adapter's own _verify_origin stays as defense in depth.
+        #
+        # Only added to the REGIONAL (API Gateway) ACL. The CLOUDFRONT ACL must
+        # NOT have it: at the CloudFront edge the header has not been injected
+        # yet, so this rule would block all legitimate traffic.
+        if origin_header and origin_secret:
+            verify_rule = wafv2.CfnWebACL.RuleProperty(
+                name="VerifyOriginHeader",
+                # Highest precedence: reject spoofed/direct traffic before the
+                # rate-based and managed rules spend any evaluation on it. WAF
+                # evaluates rules in ascending priority order, so this must be
+                # the lowest number of any rule in the ACL.
+                priority=0,
+                action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+                statement=wafv2.CfnWebACL.StatementProperty(
+                    # NOT(header == secret) → matches absent or mismatched header.
+                    not_statement=wafv2.CfnWebACL.NotStatementProperty(
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            byte_match_statement=wafv2.CfnWebACL.ByteMatchStatementProperty(
+                                field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(
+                                    single_header={"Name": origin_header},
+                                ),
+                                positional_constraint="EXACTLY",
+                                search_string=origin_secret,
+                                text_transformations=[
+                                    wafv2.CfnWebACL.TextTransformationProperty(
+                                        priority=0, type="NONE",
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ),
+                ),
+                visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                    sampled_requests_enabled=True, cloud_watch_metrics_enabled=True,
+                    metric_name=f"{id}VerifyOriginMetric",
+                ),
+            )
+            rules.append(verify_rule)
         for name, priority in managed_rules:
+            # The Common Rule Set's SizeRestrictions_BODY rule blocks request
+            # bodies over 8 KB by default. Our adapters accept policies up to
+            # 50 KB (MAX_POLICY_SIZE), so without this override a 8-50 KB policy
+            # would be blocked by WAF (403) before reaching API Gateway, despite
+            # passing the adapter's own size check. Set that single rule to Count
+            # so the adapter's 50 KB limit is the effective ceiling. All other
+            # Common Rule Set rules keep their default Block action.
+            rule_action_overrides = None
+            if name == "AWSManagedRulesCommonRuleSet":
+                rule_action_overrides = [
+                    wafv2.CfnWebACL.RuleActionOverrideProperty(
+                        name="SizeRestrictions_BODY",
+                        action_to_use=wafv2.CfnWebACL.RuleActionProperty(
+                            count=wafv2.CfnWebACL.CountActionProperty(),
+                        ),
+                    ),
+                ]
             rules.append(wafv2.CfnWebACL.RuleProperty(
                 name=name, priority=priority,
                 override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
                 statement=wafv2.CfnWebACL.StatementProperty(
                     managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
                         vendor_name="AWS", name=name,
+                        rule_action_overrides=rule_action_overrides,
                     )
                 ),
                 visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(

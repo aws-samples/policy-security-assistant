@@ -204,7 +204,7 @@ def _response(status_code, body):
         "headers": {
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": allowed_origin,
-            "Access-Control-Allow-Headers": "Content-Type,X-Api-Key",
+            "Access-Control-Allow-Headers": "Content-Type",
         },
         "body": json.dumps(body),
     }

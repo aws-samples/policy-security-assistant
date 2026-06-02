@@ -50,7 +50,7 @@ logger.setLevel(logging.INFO)
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-MODEL_ID = os.environ.get("MODEL_ID", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+MODEL_ID = os.environ.get("MODEL_ID", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
 # Region for Bedrock and IAM Access Analyzer. Set by CDK to the deploy region.
 # Falls back to the runtime's own region (AWS_REGION), never a hardcoded region.
 BEDROCK_REGION = os.environ.get("BEDROCK_REGION") or os.environ.get("AWS_REGION", "us-east-1")

@@ -1,0 +1,5 @@
+# Test-only deps for the CDK infrastructure assertions.
+# aws-cdk-lib / constructs come from cdk/requirements.txt (already installed
+# in the deploy venv). These tests use aws_cdk.assertions, which ships with
+# aws-cdk-lib, so only pytest is needed on top.
+pytest>=8.0

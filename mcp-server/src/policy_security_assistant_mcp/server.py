@@ -42,7 +42,7 @@ def build_server(client: PolicyAssistantClient | None = None) -> FastMCP:
         name="analyze_iam_policy",
         description=(
             "Analyze an AWS IAM policy for least-privilege compliance. "
-            "Returns a markdown analysis from Claude Sonnet 4.5 (compliance "
+            "Returns a markdown analysis from Claude Haiku 4.5 (compliance "
             "score 1-10, issues found, recommended improvements) plus "
             "structured findings from IAM Access Analyzer."
         ),

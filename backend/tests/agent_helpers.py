@@ -27,9 +27,11 @@ class _FakeAgent:
 
     response_text: str = ""
     constructor_calls: list[dict[str, Any]] = []
+    instances: list["_FakeAgent"] = []
 
     def __init__(self, **kwargs: Any) -> None:
         type(self).constructor_calls.append(kwargs)
+        type(self).instances.append(self)
         self.kwargs = kwargs
         self.calls: list[str] = []
 
@@ -77,6 +79,7 @@ def _install_stub_modules() -> None:
     Idempotent: re-installing replaces the previous stubs and resets state.
     """
     _FakeAgent.constructor_calls = []
+    _FakeAgent.instances = []
     _FakeAgent.response_text = ""
 
     strands_mod = types.ModuleType("strands")

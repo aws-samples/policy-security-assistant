@@ -15,7 +15,10 @@ from typing import Any
 
 import httpx
 
-DEFAULT_TIMEOUT_SECONDS = 90.0
+# Upstream hard-caps at the API Gateway REST integration timeout (29s) plus a
+# small CloudFront/network margin. A larger client timeout would only keep the
+# client waiting on a request the backend has already abandoned with a 504.
+DEFAULT_TIMEOUT_SECONDS = 35.0
 
 
 class PolicyAssistantError(RuntimeError):

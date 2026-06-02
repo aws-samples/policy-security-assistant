@@ -174,6 +174,7 @@ def lambda_handler(event, context):
 
         analysis = agent_result.get("message", "")
         aa_findings = agent_result.get("aa_findings", [])
+        aa_validated = agent_result.get("aa_validated", False)
         duration_ms = int((time.time() - start_time) * 1000)
 
         _write_audit(request_id, policy_text or user_text, lang, analysis, duration_ms)
@@ -187,6 +188,7 @@ def lambda_handler(event, context):
             "message": analysis,
             "request_id": request_id,
             "aa_findings": aa_findings,
+            "aa_validated": aa_validated,
         })
 
     except KeyError as e:
@@ -220,7 +222,7 @@ def _response(status_code, body):
         "headers": {
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": allowed_origin,
-            "Access-Control-Allow-Headers": "Content-Type,X-Api-Key",
+            "Access-Control-Allow-Headers": "Content-Type",
         },
         "body": json.dumps(body),
     }

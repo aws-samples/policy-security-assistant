@@ -294,6 +294,53 @@ select { width: auto; min-width: 160px; cursor: pointer; }
   padding: 0.5rem 0;
 }
 
+/* ── Compliance score bubble (inline, per analysis) ── */
+
+.score-bubble {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  align-self: flex-start;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-weight: 700;
+}
+.score-bubble-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  font-weight: 700;
+}
+.score-bubble-value { font-size: 0.9rem; line-height: 1; }
+.score-bubble-max { font-size: 0.7rem; font-weight: 600; opacity: 0.7; }
+
+/* ── Compliance score chip (pinned in the chat header) ── */
+
+.chat-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+.score-chip {
+  display: inline-flex;
+  align-items: baseline;
+  padding: 0.4rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.score-chip-max { font-size: 0.75em; font-weight: 600; opacity: 0.7; }
+
+/* Shared color bands — red (poor), amber (moderate), green (good) */
+.score-low { background: #f8d7da; color: #842029; border-color: #f1aeb5; }
+.score-mid { background: #fff3cd; color: #664d03; border-color: #ffe69c; }
+.score-high { background: #d1e7dd; color: #0f5132; border-color: #a3cfbb; }
+
 .chat-input-form {
   display: flex;
   gap: 0.5rem;
